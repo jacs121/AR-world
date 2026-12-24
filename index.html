@@ -28,25 +28,18 @@ const $ = id => document.getElementById(id);
 const video = $("video"), view = $("view"), ctx = view.getContext("2d");
 const buffer = document.createElement("canvas");
 const bctx = buffer.getContext("2d", {willReadFrequently:true});
-const W = 640;
-let H, previous = null, last = 0, running = false;
-let position = [0, 0, 0], roll = 0;
-
-// Adaptive stabilization: fast motion responds quickly; tiny motion is
-// smoothed more heavily to suppress camera noise.
-const SLOW_EMA_ALPHA = 0.30;
-const FAST_EMA_ALPHA = 0.78;
-const MIN_PIXEL_MOTION = 0.12;
-const MIN_SCALE_MOTION = 0.00012;
-let filteredStep = [0, 0, 0], filteredRoll = 0;
+const LONG_SIDE = 640;   // processing size of the longer image side
+const LEVELS = 4;        // image pyramid: full, 1/2, 1/4, 1/8
+const R = 7;             // 15x15 tracking window
+let W = 640, H = 360, running = false, last = 0;
+let position = [0, 0, 0], roll = 0, speed = 0;
+// key: reference frame and its pose. prev: fallback when key no longer matches.
+let key = null, prev = null;
 
 function zero() {
   position = [0, 0, 0];
-  roll = 0;
-  filteredStep = [0, 0, 0];
-  filteredRoll = 0;
-  previous = null;
-  last = 0;
+  roll = 0; speed = 0; last = 0;
+  key = prev = null;
 }
 $("zero").onclick = zero;
 
@@ -57,12 +50,14 @@ $("start").onclick = async () => {
     if (!navigator.mediaDevices?.getUserMedia)
       throw Error("Use HTTPS or localhost.");
     stream = await navigator.mediaDevices.getUserMedia({
-      video:{facingMode:{ideal:"environment"}, width:{ideal:1280}},
+      video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, frameRate:{ideal:30}},
       audio:false
     });
     video.srcObject = stream;
     await video.play();
-    H = Math.round(W * video.videoHeight / video.videoWidth);
+    const k = LONG_SIDE / Math.max(video.videoWidth, video.videoHeight);
+    W = Math.round(video.videoWidth * k);
+    H = Math.round(video.videoHeight * k);
     view.width = buffer.width = W;
     view.height = buffer.height = H;
     $("zero").disabled = false;
@@ -82,10 +77,22 @@ function gray() {
   for (let i=0; i<raw.length; i++)
     raw[i] = (rgba[4*i]+2*rgba[4*i+1]+rgba[4*i+2]) >> 2;
 
-  // Keep the original grayscale detail for feature matching.
-  // A median filter was suppressing small corners and fine texture,
-  // which made rotational flow much harder to estimate.
   return raw;
+}
+
+// Each level is a 2x2 average of the one below, which also smooths noise.
+function pyramid(data, w, h) {
+  const levels = [{data, w, h}];
+  for (let l=1; l<LEVELS; l++) {
+    const s = levels[l-1], nw = s.w >> 1, nh = s.h >> 1;
+    const d = new Float32Array(nw * nh);
+    for (let y=0; y<nh; y++) for (let x=0; x<nw; x++) {
+      const k = 2*y*s.w + 2*x;
+      d[y*nw+x] = (s.data[k]+s.data[k+1]+s.data[k+s.w]+s.data[k+s.w+1]) / 4;
+    }
+    levels.push({data:d, w:nw, h:nh});
+  }
+  return levels;
 }
 
 // Choose one corner-like patch per grid cell.
@@ -112,48 +119,92 @@ function features(g) {
   return points;
 }
 
-// Match a larger 17x17 image patch, rather than a handful of pixels.
-function match(a,b,p) {
-  const R=8;
-  if (p.x<R+1 || p.y<R+1 || p.x>=W-R-1 || p.y>=H-R-1) return null;
-  let dx=0, dy=0, best=Infinity, second=Infinity;
-  for (const stride of [4,2,1]) {
-    let bx=dx, by=dy;
-    best=Infinity; second=Infinity;
-    const range = stride===4 ? 6 : (stride===2 ? 3 : 2);
-    for (let j=-range;j<=range;j++) for (let i=-range;i<=range;i++) {
-      const u=dx+i*stride, v=dy+j*stride;
-      const x=p.x+u, y=p.y+v;
-      if (x<R+1 || y<R+1 || x>=W-R-1 || y>=H-R-1) continue;
-      let err=0;
-      // 9x9 samples distributed across the full 17x17 patch.
-      for (let yy=-R;yy<=R;yy+=2) for (let xx=-R;xx<=R;xx+=2) {
-        const d=a[(p.y+yy)*W+p.x+xx]-b[(y+yy)*W+x+xx];
-        err+=d*d;
+// Rough whole-image shift, found exhaustively on the smallest level.
+// Covers up to a quarter of the frame between two frames.
+function coarseShift(a, b) {
+  const A = a[LEVELS-1], B = b[LEVELS-1], {w, h} = A;
+  const rx = w >> 2, ry = h >> 2;
+  let best = Infinity, shift = {u:0, v:0};
+  for (let v=-ry; v<=ry; v++) for (let u=-rx; u<=rx; u++) {
+    let sum=0, sq=0, n=0;
+    for (let y=Math.max(0,-v); y<Math.min(h,h-v); y++)
+      for (let x=Math.max(0,-u); x<Math.min(w,w-u); x++) {
+        const d = B.data[(y+v)*w+x+u] - A.data[y*w+x];
+        sum+=d; sq+=d*d; n++;
       }
-      if (err<best) { second=best; best=err; bx=u; by=v; }
-      else if (err<second) second=err;
-    }
-    dx=bx; dy=by;
+    const err = sq/n - (sum/n)**2;   // ignores brightness changes
+    if (err < best) { best=err; shift={u:u<<(LEVELS-1), v:v<<(LEVELS-1)}; }
   }
-  // Reject noisy patches and matches without a clearly better candidate.
-  if (!Number.isFinite(second) || best/81>1350 || best>=second*0.94) return null;
-  return {...p, u:dx, v:dy};
+  return shift;
 }
 
-// A valid match should return close to its starting point when searched backward.
-function verifiedMatch(a,b,p) {
-  const forward=match(a,b,p);
-  if (!forward) return null;
-  const reverse=match(b,a,{x:p.x+forward.u,y:p.y+forward.v});
-  if (!reverse || Math.hypot(forward.u+reverse.u,forward.v+reverse.v)>1.5)
-    return null;
-  return forward;
+function sample(img, x, y) {
+  const {data, w, h} = img;
+  x = Math.max(0, Math.min(w-1.001, x));
+  y = Math.max(0, Math.min(h-1.001, y));
+  const xi = x|0, yi = y|0, fx = x-xi, fy = y-yi, k = yi*w+xi;
+  return (data[k]*(1-fx) + data[k+1]*fx) * (1-fy)
+       + (data[k+w]*(1-fx) + data[k+w+1]*fx) * fy;
+}
+
+// Pyramidal Lucas-Kanade: sub-pixel tracking, refined coarse to fine.
+const N = (2*R+1)**2;
+const T = new Float32Array(N), GX = new Float32Array(N),
+      GY = new Float32Array(N), D = new Float32Array(N);
+function track(a, b, p, guess) {
+  let u = guess.u / 2**(LEVELS-1), v = guess.v / 2**(LEVELS-1), error = 0;
+  for (let l=LEVELS-1; l>=0; l--) {
+    const A=a[l], B=b[l];
+    const px = (p.x+.5)/2**l - .5, py = (p.y+.5)/2**l - .5;
+    let n=0, mx=0, my=0;
+    for (let j=-R; j<=R; j++) for (let i=-R; i<=R; i++, n++) {
+      const x=px+i, y=py+j;
+      T[n] = sample(A,x,y);
+      mx += GX[n] = (sample(A,x+1,y) - sample(A,x-1,y)) / 2;
+      my += GY[n] = (sample(A,x,y+1) - sample(A,x,y-1)) / 2;
+    }
+    mx/=N; my/=N;
+    let gxx=0, gxy=0, gyy=0;
+    for (n=0; n<N; n++) {
+      GX[n]-=mx; GY[n]-=my;
+      gxx+=GX[n]*GX[n]; gxy+=GX[n]*GY[n]; gyy+=GY[n]*GY[n];
+    }
+    const det = gxx*gyy - gxy*gxy;
+    if (det > 1e-3) {
+      for (let it=0; it<12; it++) {
+        let mean=0; n=0;
+        for (let j=-R; j<=R; j++) for (let i=-R; i<=R; i++, n++)
+          mean += D[n] = T[n] - sample(B, px+i+u, py+j+v);
+        mean/=N;
+        let bx=0, by=0; error=0;
+        for (n=0; n<N; n++) {
+          const d=D[n]-mean;
+          bx+=d*GX[n]; by+=d*GY[n]; error+=Math.abs(d);
+        }
+        const du=(gyy*bx-gxy*by)/det, dv=(gxx*by-gxy*bx)/det;
+        u+=du; v+=dv;
+        if (du*du+dv*dv < 0.001) break;
+      }
+    }
+    if (l) { u*=2; v*=2; }
+  }
+  const x=p.x+u, y=p.y+v;
+  if (x<R || y<R || x>=W-R || y>=H-R || error/N>20) return null;
+  return {...p, u, v};
+}
+
+// A valid match must return to its starting point when tracked backward.
+function verifiedMatch(a, b, p, guess) {
+  const f = track(a, b, p, guess);
+  if (!f) return null;
+  const r = track(b, a, {x:p.x+f.u, y:p.y+f.v}, {u:-guess.u, v:-guess.v});
+  if (!r || Math.hypot(f.u+r.u, f.v+r.v) > 1) return null;
+  return f;
 }
 
 // Fit a shared similarity flow: shift + expansion + roll.
 function fit(points) {
-  if (points.length<3) return null;
+  if (points.length<2) return null;
   let x=0,y=0,u=0,v=0;
   for (const p of points) {
     x+=p.x-W/2; y+=p.y-H/2; u+=p.u; v+=p.v;
@@ -176,81 +227,107 @@ function residual(m,p) {
                     p.v-(m.ty+m.r*x+m.s*y));
 }
 function estimate(points) {
+  if (points.length<12) return null;
   let best=[];
-  for (let i=0;i<160 && points.length>=8;i++) {
-    const sample=Array.from({length:4},
-      ()=>points[Math.floor(Math.random()*points.length)]);
-    const m=fit(sample);
+  for (let i=0; i<200; i++) {
+    const p = points[Math.floor(Math.random()*points.length)];
+    const q = points[Math.floor(Math.random()*points.length)];
+    const m = fit([p,q]);   // rejects pairs that are too close together
     if (!m) continue;
-    const good=points.filter(p=>residual(m,p)<2.8);
+    const good = points.filter(p=>residual(m,p)<2);
     if (good.length>best.length) best=good;
   }
-  const m=fit(best);
+  let m = fit(best);
   if (!m) return null;
-  const good=points.filter(p=>residual(m,p)<2.8);
+  const good = points.filter(p=>residual(m,p)<2);
+  m = fit(good);
+  if (!m) return null;
   // Require agreement across the image, not just on one object.
-  const regions=new Set(good.map(p=>
+  const regions = new Set(good.map(p=>
     Math.min(2,Math.floor(p.x/W*3))+","+
     Math.min(2,Math.floor(p.y/H*3))));
-  const edge=good.filter(p=>
-    p.x<W*.2 || p.x>W*.8 || p.y<H*.2 || p.y>H*.8).length;
-  const reliable=good.length>=12 && good.length>=points.length*.65
-    && regions.size>=6 && edge>=good.length*.3;
-  return {m,good,reliable,regions:regions.size};
+  const reliable = good.length>=12 && good.length>=points.length*.5
+    && regions.size>=4;
+  return {m, good, reliable, regions:regions.size};
 }
+
+// Motion of the scene from reference frame a to frame b.
+function compare(a, b) {
+  const candidates = features(a.pyr[0].data);
+  const guess = coarseShift(a.pyr, b);
+  const pts = candidates
+    .map(p=>verifiedMatch(a.pyr, b, p, guess)).filter(Boolean);
+  return {candidates, pts, result:estimate(pts)};
+}
+
+// Pose of the current frame = reference pose + measured motion.
+function compose(ref, m) {
+  const step = [-m.tx/W, m.ty/H, Math.log(1+m.s)];
+  return {
+    position: ref.position.map((v,i)=>v+step[i]),
+    roll: ref.roll - Math.atan2(m.r,1+m.s)*180/Math.PI
+  };
+}
+
+// Process one new grayscale frame.
+function update(now, dt) {
+  const pyr = pyramid(now, W, H);
+  if (!key) {
+    key = prev = {pyr, position:[...position], roll};
+    return null;
+  }
+  let ref = key, c = compare(ref, pyr);
+  if (!c.result?.reliable && prev !== key) {
+    ref = prev; c = compare(ref, pyr);
+  }
+  const before = position;
+  let rekey = true;
+  if (c.result?.reliable) {
+    const {m} = c.result;
+    ({position, roll} = compose(ref, m));
+    // Holding the reference while motion is small stops noise from piling up.
+    rekey = Math.hypot(m.tx,m.ty) > 24 || Math.abs(m.s) > .05
+         || Math.abs(m.r) > .08 || c.result.good.length < 30;
+    const raw = dt ? Math.hypot(...position.map((v,i)=>v-before[i]))/dt : 0;
+    speed += .4 * (raw - speed);   // smoothing affects the readout only
+  } else speed = 0;
+  prev = {pyr, position:[...position], roll};
+  if (rekey || ref !== key) key = prev;
+  return c;
+}
+
 function frame(t) {
   if (!running) return;
   requestAnimationFrame(frame);
-  if (video.readyState<2 || (last && t-last<100)) return;
-  const now=gray(), dt=last ? (t-last)/1000 : 0;
+  // Process every new camera frame; less time between frames = less motion.
+  if (video.readyState<2 || video.currentTime===frame.seen) return;
+  frame.seen = video.currentTime;
+  const dt = last ? (t-last)/1000 : 0;
+  last = t;
+  const now = gray();
   ctx.drawImage(buffer,0,0);
-  let speed=0;
-  if (previous && dt>0 && dt<.4) {
-    const candidates=features(previous);
-    const pts=candidates.map(p=>verifiedMatch(previous,now,p)).filter(Boolean);
-    const result=estimate(pts);
-    const good=new Set(result?.good || []);
+  const c = update(now, dt);
+  if (!c) $("status").textContent="Acquiring scene";
+  else {
+    const {result, pts, candidates} = c;
+    const good = new Set(result?.good || []);
     for (const p of pts) {
       ctx.fillStyle=good.has(p) ? "#4cffb0" : "#ff9b38";
       ctx.beginPath();
       ctx.arc(p.x+p.u,p.y+p.v,3,0,Math.PI*2);
       ctx.fill();
     }
-    if (result?.reliable) {
-      const {m}=result;
-      let step=[-m.tx/W,m.ty/H,m.s];
-
-      // Ignore sub-pixel jitter, then low-pass the accepted motion.
-      if (Math.abs(m.tx) < MIN_PIXEL_MOTION) step[0]=0;
-      if (Math.abs(m.ty) < MIN_PIXEL_MOTION) step[1]=0;
-      if (Math.abs(m.s) < MIN_SCALE_MOTION) step[2]=0;
-      const motionPixels = Math.hypot(m.tx, m.ty);
-      const motionAlpha = SLOW_EMA_ALPHA +
-        (FAST_EMA_ALPHA - SLOW_EMA_ALPHA) *
-        Math.min(1, motionPixels / 8);
-      filteredStep = filteredStep.map((v,i)=>
-        v + motionAlpha * (step[i] - v));
-      const rawRoll = -Math.atan2(m.r,1+m.s)*180/Math.PI;
-      filteredRoll += motionAlpha * (rawRoll-filteredRoll);
-
-      position=position.map((v,i)=>v+filteredStep[i]);
-      // Accumulate the smoothed angular change each accepted frame.
-      roll += filteredRoll;
-      speed=Math.hypot(...filteredStep)/dt;
-      $("status").textContent=
-        `Background consensus: ${good.size}/${pts.length} verified (${candidates.length} features), ${result.regions}/9 regions`;
-    } else {
-      $("status").textContent=
-        `Ambiguous motion — counter paused (${good.size}/${pts.length} verified; ${candidates.length} features)`;
-    }
-  } else $("status").textContent="Acquiring scene";
+    const counts = `${good.size}/${pts.length} verified (${candidates.length} features)`;
+    $("status").textContent = result?.reliable
+      ? `Tracking: ${counts}, ${result.regions}/9 regions, ${dt ? Math.round(1/dt) : 0} fps`
+      : `Tracking lost, motion not counted: ${counts}`;
+  }
   $("values").textContent=
     `Relative X: ${position[0].toFixed(3)}\n`+
     `Relative Y: ${position[1].toFixed(3)}\n`+
     `Relative forward: ${position[2].toFixed(3)}\n`+
     `Roll estimate: ${roll.toFixed(1)}°\n`+
     `Speed: ${speed.toFixed(3)} relative units/s`;
-  previous=now; last=t;
 }
 </script>
 </body>
