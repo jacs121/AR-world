@@ -30,6 +30,7 @@ const $ = id => document.getElementById(id);
 const view=$("view"), ctx=view.getContext("2d", {willReadFrequently:true});
 const map=$("map"), mctx=map.getContext("2d"), video=$("video");
 let alva, finder, tap=null, hadPose=false, seen=-1, note="";
+let mark=null, offScreen=false, shown=null, reach=.5;
 
 $("start").onclick = async () => {
   $("start").disabled = true;
@@ -42,7 +43,9 @@ $("start").onclick = async () => {
     const k = 640/Math.max(video.videoWidth, video.videoHeight);
     view.width = Math.round(video.videoWidth*k);
     view.height = Math.round(video.videoHeight*k);
-    alva = await AlvaAR.Initialize(view.width, view.height);
+    // Add ?fov=60 to the address if off-screen positions are consistently off.
+    const fov = Number(new URLSearchParams(location.search).get("fov")) || 45;
+    alva = await AlvaAR.Initialize(view.width, view.height, fov);
     finder = new ObjectFinder(alva.intrinsics);
     requestAnimationFrame(frame);
   } catch (e) {
@@ -51,7 +54,7 @@ $("start").onclick = async () => {
     $("start").disabled = false;
   }
 };
-$("reset").onclick = () => { alva?.reset(); finder?.clear(); hadPose=false; note=""; };
+$("reset").onclick = () => { alva?.reset(); finder?.clear(); hadPose=false; note=""; shown=mark=null; reach=.5; };
 view.onclick = e => {
   const r = view.getBoundingClientRect();
   tap = {x:Math.round((e.clientX-r.left)*view.width/r.width),
@@ -68,7 +71,10 @@ function frame() {
   const raw = alva.findCameraPose(rgba);
   if (!raw) {
     // AlvaAR restarts with a new origin, so old coordinates are meaningless.
-    if (hadPose) { finder.clear(); note="Tracking was reset. Tap the object again. "; }
+    if (hadPose) {
+      note = finder.first || finder.pending ? "Tracking reset. Show the object again. " : "";
+      finder.forgetPosition(); shown=mark=null; reach=.5;
+    }
     hadPose=false; tap=null;
     $("status").textContent = note+"Starting up: move the camera slowly sideways.";
     for (const p of alva.getFramePoints()) { ctx.fillStyle="white"; ctx.fillRect(p.x,p.y,2,2); }
@@ -84,8 +90,23 @@ function frame() {
     tap = null;
   }
   finder.update(img, pose);
-  draw(pose);
-  drawMap(pose);
+  const steady = smooth(pose);
+  draw(steady);
+  drawMap(steady);
+}
+
+// Steadies the drawing: heavy smoothing for jitter, little for real motion.
+function smooth(pose) {
+  if (!shown) return shown = pose;
+  const d = i => pose[i]-shown[i];
+  const k = Math.min(1, .2 + 25*Math.hypot(d(8),d(9),d(10))
+                           + 10*Math.hypot(d(12),d(13),d(14)));
+  shown = shown.map((v,i)=>v+k*d(i));
+  for (const r of [0,4,8]) {   // keep the rotation rows unit length
+    const n = Math.hypot(shown[r], shown[r+1], shown[r+2]);
+    for (let i=0;i<3;i++) shown[r+i]/=n;
+  }
+  return shown;
 }
 
 function draw(pose) {
@@ -97,6 +118,7 @@ function draw(pose) {
     ? "Keep it in view and move sideways to measure its position."
     : "Lost before its position was measured. Show it again or tap it.");
   const s = project(pose, finder.K, P);
+  if (s) { s.x += finder.offset.x; s.y += finder.offset.y; }
   if (s && s.x>=0 && s.y>=0 && s.x<W && s.y<H) {
     if (!visible) ring(s.x, s.y, "#ffd84c");
     return say(visible ? "Object visible, position saved."
@@ -120,9 +142,10 @@ function ring(x,y,color) {
 // Top view of the world X-Z plane: camera, its view cone, and the object.
 function drawMap(pose) {
   const cam=[pose[12],pose[14]], P=finder.P, obj=P&&[P[0],P[2]];
-  const reach = Math.max(.5, Math.abs(cam[0]), Math.abs(cam[1]),
-    ...(obj ? obj.map(Math.abs) : [])) * 1.2;
-  const to = ([x,z]) => [150+x/reach*140, 150-z/reach*140];
+  // The scale only grows, so the whole map doesn't pulse every frame.
+  reach = Math.max(reach, Math.abs(cam[0]), Math.abs(cam[1]),
+    ...(obj ? obj.map(Math.abs) : []));
+  const to = ([x,z]) => [150+x/reach*115, 150-z/reach*115];
   mctx.clearRect(0,0,300,300);
   const half = Math.atan(view.width/2/finder.K.fx);
   const heading = Math.atan2(-pose[10], pose[2]);   // canvas angle of camera forward
