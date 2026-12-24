@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera vs. scene motion</title>
+<style>
+  body { background:#15171b; color:white; font:16px system-ui; margin:0 }
+  main { max-width:900px; margin:auto; padding:16px }
+  button { padding:10px 16px; cursor:pointer }
+  canvas { width:100%; display:block; background:#252830; margin:12px 0 }
+  video { display:none }
+  pre { white-space:pre-wrap; line-height:1.5 }
+</style>
+</head>
+<body>
+<main>
+  <button id="start">Start camera</button>
+  <button id="zero" disabled>Zero motion</button>
+  <p id="status">Camera off</p>
+  <canvas id="view" width="640" height="360"></canvas>
+  <video id="video" autoplay muted playsinline></video>
+  <p>Green: background agreement. Orange: inconsistent motion.</p>
+  <pre id="values"></pre>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const video = $("video"), view = $("view"), ctx = view.getContext("2d");
+const buffer = document.createElement("canvas");
+const bctx = buffer.getContext("2d", {willReadFrequently:true});
+const W = 640;
+let H, previous = null, last = 0, running = false;
+let position = [0, 0, 0], roll = 0;
+
+// Stabilization controls. Lower EMA_ALPHA = steadier but slower response.
+const EMA_ALPHA = 0.28;
+const MIN_PIXEL_MOTION = 0.12;
+const MIN_SCALE_MOTION = 0.00012;
+let filteredStep = [0, 0, 0], filteredRoll = 0;
+
+function zero() {
+  position = [0, 0, 0];
+  roll = 0;
+  filteredStep = [0, 0, 0];
+  filteredRoll = 0;
+  previous = null;
+  last = 0;
+}
+$("zero").onclick = zero;
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  let stream;
+  try {
+    if (!navigator.mediaDevices?.getUserMedia)
+      throw Error("Use HTTPS or localhost.");
+    stream = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:"environment"}, width:{ideal:1280}},
+      audio:false
+    });
+    video.srcObject = stream;
+    await video.play();
+    H = Math.round(W * video.videoHeight / video.videoWidth);
+    view.width = buffer.width = W;
+    view.height = buffer.height = H;
+    $("zero").disabled = false;
+    running = true;
+    requestAnimationFrame(frame);
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop());
+    $("status").textContent = e.message;
+    $("start").disabled = false;
+  }
+};
+
+function gray() {
+  bctx.drawImage(video, 0, 0, W, H);
+  const rgba = bctx.getImageData(0, 0, W, H).data;
+  const raw = new Uint8Array(W * H);
+  for (let i=0; i<raw.length; i++)
+    raw[i] = (rgba[4*i]+2*rgba[4*i+1]+rgba[4*i+2]) >> 2;
+
+  // Keep the original grayscale detail for feature matching.
+  // A median filter was suppressing small corners and fine texture,
+  // which made rotational flow much harder to estimate.
+  return raw;
+}
+
+// Choose one corner-like patch per grid cell.
+function features(g) {
+  const points = [], cell = 32, margin = 16;
+  for (let cy=margin; cy<H-margin; cy+=cell) {
+    for (let cx=margin; cx<W-margin; cx+=cell) {
+      let best = 0, point = null;
+      for (let y=cy; y<Math.min(cy+cell,H-margin); y+=4) {
+        for (let x=cx; x<Math.min(cx+cell,W-margin); x+=4) {
+          let a=0,b=0,c=0;
+          for (let j=-2;j<=2;j++) for (let i=-2;i<=2;i++) {
+            const k=(y+j)*W+x+i;
+            const dx=g[k+1]-g[k-1], dy=g[k+W]-g[k-W];
+            a+=dx*dx; b+=dx*dy; c+=dy*dy;
+          }
+          const score=(a+c-Math.hypot(a-c,2*b))/2;
+          if (score>best) { best=score; point={x,y}; }
+        }
+      }
+      if (best>900) points.push(point);
+    }
+  }
+  return points;
+}
+
+// Match a larger 17x17 image patch, rather than a handful of pixels.
+function match(a,b,p) {
+  const R=8;
+  if (p.x<R+1 || p.y<R+1 || p.x>=W-R-1 || p.y>=H-R-1) return null;
+  let dx=0, dy=0, best=Infinity, second=Infinity;
+  for (const stride of [4,2,1]) {
+    let bx=dx, by=dy;
+    best=Infinity; second=Infinity;
+    const range = stride===4 ? 3 : 2;
+    for (let j=-range;j<=range;j++) for (let i=-range;i<=range;i++) {
+      const u=dx+i*stride, v=dy+j*stride;
+      const x=p.x+u, y=p.y+v;
+      if (x<R+1 || y<R+1 || x>=W-R-1 || y>=H-R-1) continue;
+      let err=0;
+      // 9x9 samples distributed across the full 17x17 patch.
+      for (let yy=-R;yy<=R;yy+=2) for (let xx=-R;xx<=R;xx+=2) {
+        const d=a[(p.y+yy)*W+p.x+xx]-b[(y+yy)*W+x+xx];
+        err+=d*d;
+      }
+      if (err<best) { second=best; best=err; bx=u; by=v; }
+      else if (err<second) second=err;
+    }
+    dx=bx; dy=by;
+  }
+  // Reject noisy patches and matches without a clearly better candidate.
+  if (!Number.isFinite(second) || best/81>1350 || best>=second*0.94) return null;
+  return {...p, u:dx, v:dy};
+}
+
+// A valid match should return close to its starting point when searched backward.
+function verifiedMatch(a,b,p) {
+  const forward=match(a,b,p);
+  if (!forward) return null;
+  const reverse=match(b,a,{x:p.x+forward.u,y:p.y+forward.v});
+  if (!reverse || Math.hypot(forward.u+reverse.u,forward.v+reverse.v)>1.5)
+    return null;
+  return forward;
+}
+
+// Fit a shared similarity flow: shift + expansion + roll.
+function fit(points) {
+  if (points.length<3) return null;
+  let x=0,y=0,u=0,v=0;
+  for (const p of points) {
+    x+=p.x-W/2; y+=p.y-H/2; u+=p.u; v+=p.v;
+  }
+  const n=points.length;
+  x/=n; y/=n; u/=n; v/=n;
+  let den=0,s=0,r=0;
+  for (const p of points) {
+    const a=p.x-W/2-x, b=p.y-H/2-y;
+    const c=p.u-u, d=p.v-v;
+    den+=a*a+b*b; s+=a*c+b*d; r+=a*d-b*c;
+  }
+  if (den<1000) return null;
+  s/=den; r/=den;
+  return {s,r,tx:u-s*x+r*y,ty:v-r*x-s*y};
+}
+function residual(m,p) {
+  const x=p.x-W/2, y=p.y-H/2;
+  return Math.hypot(p.u-(m.tx+m.s*x-m.r*y),
+                    p.v-(m.ty+m.r*x+m.s*y));
+}
+function estimate(points) {
+  let best=[];
+  for (let i=0;i<160 && points.length>=8;i++) {
+    const sample=Array.from({length:4},
+      ()=>points[Math.floor(Math.random()*points.length)]);
+    const m=fit(sample);
+    if (!m) continue;
+    const good=points.filter(p=>residual(m,p)<2.8);
+    if (good.length>best.length) best=good;
+  }
+  const m=fit(best);
+  if (!m) return null;
+  const good=points.filter(p=>residual(m,p)<2.8);
+  // Require agreement across the image, not just on one object.
+  const regions=new Set(good.map(p=>
+    Math.min(2,Math.floor(p.x/W*3))+","+
+    Math.min(2,Math.floor(p.y/H*3))));
+  const edge=good.filter(p=>
+    p.x<W*.2 || p.x>W*.8 || p.y<H*.2 || p.y>H*.8).length;
+  const reliable=good.length>=12 && good.length>=points.length*.65
+    && regions.size>=6 && edge>=good.length*.3;
+  return {m,good,reliable,regions:regions.size};
+}
+function frame(t) {
+  if (!running) return;
+  requestAnimationFrame(frame);
+  if (video.readyState<2 || (last && t-last<100)) return;
+  const now=gray(), dt=last ? (t-last)/1000 : 0;
+  ctx.drawImage(buffer,0,0);
+  let speed=0;
+  if (previous && dt>0 && dt<.4) {
+    const candidates=features(previous);
+    const pts=candidates.map(p=>verifiedMatch(previous,now,p)).filter(Boolean);
+    const result=estimate(pts);
+    const good=new Set(result?.good || []);
+    for (const p of pts) {
+      ctx.fillStyle=good.has(p) ? "#4cffb0" : "#ff9b38";
+      ctx.beginPath();
+      ctx.arc(p.x+p.u,p.y+p.v,3,0,Math.PI*2);
+      ctx.fill();
+    }
+    if (result?.reliable) {
+      const {m}=result;
+      let step=[-m.tx/W,m.ty/H,m.s];
+
+      // Ignore sub-pixel jitter, then low-pass the accepted motion.
+      if (Math.abs(m.tx) < MIN_PIXEL_MOTION) step[0]=0;
+      if (Math.abs(m.ty) < MIN_PIXEL_MOTION) step[1]=0;
+      if (Math.abs(m.s) < MIN_SCALE_MOTION) step[2]=0;
+      filteredStep = filteredStep.map((v,i)=>
+        v + EMA_ALPHA * (step[i] - v));
+      const rawRoll = -Math.atan2(m.r,1+m.s)*180/Math.PI;
+      filteredRoll += EMA_ALPHA * (rawRoll-filteredRoll);
+
+      position=position.map((v,i)=>v+filteredStep[i]);
+      // Accumulate the smoothed angular change each accepted frame.
+      roll += filteredRoll;
+      speed=Math.hypot(...filteredStep)/dt;
+      $("status").textContent=
+        `Background consensus: ${good.size}/${pts.length} verified (${candidates.length} features), ${result.regions}/9 regions`;
+    } else {
+      $("status").textContent=
+        `Ambiguous motion — counter paused (${good.size}/${pts.length} verified; ${candidates.length} features)`;
+    }
+  } else $("status").textContent="Acquiring scene";
+  $("values").textContent=
+    `Relative X: ${position[0].toFixed(3)}\n`+
+    `Relative Y: ${position[1].toFixed(3)}\n`+
+    `Relative forward: ${position[2].toFixed(3)}\n`+
+    `Roll estimate: ${roll.toFixed(1)}°\n`+
+    `Speed: ${speed.toFixed(3)} relative units/s`;
+  previous=now; last=t;
+}
+</script>
+</body>
+</html>
