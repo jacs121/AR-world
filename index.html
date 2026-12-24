@@ -32,8 +32,10 @@ const W = 640;
 let H, previous = null, last = 0, running = false;
 let position = [0, 0, 0], roll = 0;
 
-// Stabilization controls. Lower EMA_ALPHA = steadier but slower response.
-const EMA_ALPHA = 0.28;
+// Adaptive stabilization: fast motion responds quickly; tiny motion is
+// smoothed more heavily to suppress camera noise.
+const SLOW_EMA_ALPHA = 0.30;
+const FAST_EMA_ALPHA = 0.78;
 const MIN_PIXEL_MOTION = 0.12;
 const MIN_SCALE_MOTION = 0.00012;
 let filteredStep = [0, 0, 0], filteredRoll = 0;
@@ -118,7 +120,7 @@ function match(a,b,p) {
   for (const stride of [4,2,1]) {
     let bx=dx, by=dy;
     best=Infinity; second=Infinity;
-    const range = stride===4 ? 3 : 2;
+    const range = stride===4 ? 6 : (stride===2 ? 3 : 2);
     for (let j=-range;j<=range;j++) for (let i=-range;i<=range;i++) {
       const u=dx+i*stride, v=dy+j*stride;
       const x=p.x+u, y=p.y+v;
@@ -222,10 +224,14 @@ function frame(t) {
       if (Math.abs(m.tx) < MIN_PIXEL_MOTION) step[0]=0;
       if (Math.abs(m.ty) < MIN_PIXEL_MOTION) step[1]=0;
       if (Math.abs(m.s) < MIN_SCALE_MOTION) step[2]=0;
+      const motionPixels = Math.hypot(m.tx, m.ty);
+      const motionAlpha = SLOW_EMA_ALPHA +
+        (FAST_EMA_ALPHA - SLOW_EMA_ALPHA) *
+        Math.min(1, motionPixels / 8);
       filteredStep = filteredStep.map((v,i)=>
-        v + EMA_ALPHA * (step[i] - v));
+        v + motionAlpha * (step[i] - v));
       const rawRoll = -Math.atan2(m.r,1+m.s)*180/Math.PI;
-      filteredRoll += EMA_ALPHA * (rawRoll-filteredRoll);
+      filteredRoll += motionAlpha * (rawRoll-filteredRoll);
 
       position=position.map((v,i)=>v+filteredStep[i]);
       // Accumulate the smoothed angular change each accepted frame.
