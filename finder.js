@@ -69,8 +69,8 @@ export function locate(rays) {
 
 // ---- appearance tracking ----
 const R = 15;                       // 31x31 patch
-export function grab(img, x, y, scale = 1, angle = 0) {
-  const {g, w, h} = img, out = new Float32Array((2*R+1)**2);
+export function grab(img, x, y, scale = 1, angle = 0, out = new Float32Array((2*R+1)**2)) {
+  const {g, w, h} = img;
   const cs = Math.cos(angle)*scale, sn = Math.sin(angle)*scale;
   let n = 0, mean = 0, norm = 0;
   for (let j=-R; j<=R; j++) for (let i=-R; i<=R; i++, n++) {
@@ -88,21 +88,23 @@ export function grab(img, x, y, scale = 1, angle = 0) {
 export const similarity = (a,b) => { let s=0; for (let i=0;i<a.length;i++) s+=a[i]*b[i]; return s; };
 
 // Best match near (x,y) for a patch seen at this apparent size and tilt.
-export function search(img, tpl, x, y, radius, scale = 1, angle = 0) {
-  const at = (u,v) => {
-    const p = grab(img, u, v, scale, angle);
-    return {score: p ? similarity(tpl, p) : -1, x:u, y:v};
-  };
-  const coarse = [];
-  for (let v=-radius; v<=radius; v+=3) for (let u=-radius; u<=radius; u+=3)
-    coarse.push(at(Math.round(x)+u, Math.round(y)+v));
-  coarse.sort((a,b)=>b.score-a.score);
-  let best = coarse[0];
-  // Refine several candidates: the true peak is not always the best coarse one.
-  for (const c of coarse.slice(0,5))
+const scratch = new Float32Array((2*R+1)**2);
+export function search(img, tpl, x, y, rx, scale = 1, angle = 0, ry = rx) {
+  const score = (u,v) =>
+    grab(img, u, v, scale, angle, scratch) ? similarity(tpl, scratch) : -1;
+  const top = [];                       // five best coarse positions
+  for (let v=-ry; v<=ry; v+=3) for (let u=-rx; u<=rx; u+=3) {
+    const c = {x:Math.round(x)+u, y:Math.round(y)+v};
+    c.score = score(c.x, c.y);
+    if (top.length<5 || c.score>top[4].score) {
+      top.push(c); top.sort((a,b)=>b.score-a.score); top.length=Math.min(top.length,5);
+    }
+  }
+  let best = top[0];
+  for (const c of top)
     for (let v=-2; v<=2; v++) for (let u=-2; u<=2; u++) {
-      const m = at(c.x+u, c.y+v);
-      if (m.score > best.score) best = m;
+      const s = score(c.x+u, c.y+v);
+      if (s > best.score) best = {score:s, x:c.x+u, y:c.y+v};
     }
   return best;
 }
@@ -118,7 +120,7 @@ function warp(t, pose, P) {
   };
 }
 const template = (patch, pose) => ({patch,
-  right: [pose[0],pose[1],pose[2]], o: [pose[12],pose[13],pose[14]]});
+  right: [pose[0],pose[4],pose[8]], o: [pose[12],pose[13],pose[14]]});
 
 const HOLD = 8;   // missed frames tolerated before the object counts as lost
 
@@ -145,6 +147,15 @@ export class ObjectFinder {
     return true;
   }
 
+  // Used while AlvaAR has no pose: follow the object in the picture only.
+  follow(img) {
+    const patch = this.pending || this.first?.patch;
+    if (!patch) return;
+    const near = this.pos && search(img, patch, this.pos.x, this.pos.y, 18);
+    this.visible = !!near && near.score > .7;
+    if (this.visible) this.pos = {x:near.x, y:near.y};
+  }
+
   update(img, pose) {
     if (this.pending) {
       this.first = this.recent = template(this.pending, pose);
@@ -152,9 +163,9 @@ export class ObjectFinder {
     }
     if (!this.first) return;
     if (this.first.lost) {                  // look over the whole frame
-      if (this.frames++ % 5) return;
-      const f = search(img, this.first.patch, img.w/2, img.h/2, Math.max(img.w,img.h)/2);
-      if (f.score < .85) return;
+      const strip = 48, y = (this.frames++ % Math.ceil(img.h/strip))*strip + strip/2;
+      const f = search(img, this.first.patch, img.w/2, y, img.w>>1, 1, 0, strip/2);
+      if (f.score < .8) return;
       this.first = this.recent = template(this.first.patch, pose);
       this.pos = {x:f.x, y:f.y}; this.missed = 0;
     }

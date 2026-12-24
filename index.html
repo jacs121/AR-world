@@ -69,26 +69,26 @@ function frame() {
   ctx.drawImage(video,0,0,W,H);
   const rgba = ctx.getImageData(0,0,W,H);
   const raw = alva.findCameraPose(rgba);
+  const g = new Uint8Array(W*H), d = rgba.data;
+  for (let i=0;i<g.length;i++) g[i]=(d[4*i]+2*d[4*i+1]+d[4*i+2])>>2;
+  const img = {g, w:W, h:H};
+  // AlvaAR restarts with a new origin, so old coordinates are meaningless.
+  if (!raw && hadPose) {
+    finder.forgetPosition(); shown=mark=null; reach=.5; hadPose=false;
+  }
+  if (tap) {
+    note = finder.select(img, tap.x, tap.y) ? "" : "Too plain or too close to the edge. ";
+    tap = null;
+  }
   if (!raw) {
-    // AlvaAR restarts with a new origin, so old coordinates are meaningless.
-    if (hadPose) {
-      note = finder.first || finder.pending ? "Tracking reset. Show the object again. " : "";
-      finder.forgetPosition(); shown=mark=null; reach=.5;
-    }
-    hadPose=false; tap=null;
-    $("status").textContent = note+"Starting up: move the camera slowly sideways.";
+    finder.follow(img);
+    if (finder.visible) ring(finder.pos.x, finder.pos.y, "#4cffb0");
+    $("status").textContent = note+"Position not tracked yet: move the camera slowly sideways.";
     for (const p of alva.getFramePoints()) { ctx.fillStyle="white"; ctx.fillRect(p.x,p.y,2,2); }
     return;
   }
   hadPose = true;
   const pose = Array.from(raw);
-  const g = new Uint8Array(W*H), d = rgba.data;
-  for (let i=0;i<g.length;i++) g[i]=(d[4*i]+2*d[4*i+1]+d[4*i+2])>>2;
-  const img = {g, w:W, h:H};
-  if (tap) {
-    note = finder.select(img, tap.x, tap.y) ? "" : "Too plain or too close to the edge. ";
-    tap = null;
-  }
   finder.update(img, pose);
   const steady = smooth(pose);
   draw(steady);
@@ -99,7 +99,7 @@ function frame() {
 function smooth(pose) {
   if (!shown) return shown = pose;
   const d = i => pose[i]-shown[i];
-  const k = Math.min(1, .2 + 25*Math.hypot(d(8),d(9),d(10))
+  const k = Math.min(1, .4 + 25*Math.hypot(d(8),d(9),d(10))
                            + 10*Math.hypot(d(12),d(13),d(14)));
   shown = shown.map((v,i)=>v+k*d(i));
   for (const r of [0,4,8]) {   // keep the rotation rows unit length
