@@ -35,46 +35,23 @@ export function triangulate(a, b, minDeg = 3) {
   return p.map((v,i)=>(v+q[i])/2);
 }
 
-// Least-squares point closest to many rays, so one noisy sighting matters little.
-function closest(rays) {
-  const A=[0,0,0,0,0,0,0,0,0], b=[0,0,0];
-  for (const {o,d} of rays)
-    for (let i=0;i<3;i++) for (let j=0;j<3;j++) {
-      const m=(i===j?1:0)-d[i]*d[j];
-      A[3*i+j]+=m; b[i]+=m*o[j];
-    }
-  const det = M => M[0]*(M[4]*M[8]-M[5]*M[7]) - M[1]*(M[3]*M[8]-M[5]*M[6])
-                 + M[2]*(M[3]*M[7]-M[4]*M[6]);
-  const D=det(A);
-  if (Math.abs(D)<1e-9) return null;
-  return [0,1,2].map(c=>det(A.map((v,k)=>k%3===c ? b[(k-c)/3] : v))/D);
-}
-
-export function locate(rays) {
-  // Needs at least one pair of views 3 degrees apart.
-  const last=rays[rays.length-1];
-  if (!rays.some(r=>dot(r.d,last.d)<Math.cos(3*Math.PI/180)
-                 || dot(r.d,rays[0].d)<Math.cos(3*Math.PI/180))) return null;
-  let used=rays, P=closest(used);
-  for (let pass=0; P && pass<2; pass++) {   // drop rays that miss the point
-    used=rays.filter(r=>{
-      const q=sub(P,r.o), along=dot(q,r.d);
-      return along>0 && Math.hypot(...sub(q,r.d.map(v=>v*along))) < .04*along;
-    });
-    if (used.length<2) return null;
-    P=closest(used);
+// Newest sighting plus the most recent earlier one from a different enough angle.
+export function locate(sightings) {
+  const last = sightings[sightings.length-1];
+  for (let i=sightings.length-2; i>=0; i--) {
+    const P = triangulate(sightings[i], last);
+    if (P) return P;
   }
-  return P;
+  return null;
 }
 
 // ---- appearance tracking ----
 const R = 15;                       // 31x31 patch
-export function grab(img, x, y, scale = 1, angle = 0, out = new Float32Array((2*R+1)**2)) {
-  const {g, w, h} = img;
-  const cs = Math.cos(angle)*scale, sn = Math.sin(angle)*scale;
+export function grab(img, x, y, scale = 1) {
+  const {g, w, h} = img, out = new Float32Array((2*R+1)**2);
   let n = 0, mean = 0, norm = 0;
   for (let j=-R; j<=R; j++) for (let i=-R; i<=R; i++, n++) {
-    const u = Math.round(x+i*cs-j*sn), v = Math.round(y+i*sn+j*cs);
+    const u = Math.round(x+i*scale), v = Math.round(y+j*scale);
     if (u<0 || v<0 || u>=w || v>=h) return null;
     mean += out[n] = g[v*w+u];
   }
@@ -87,126 +64,66 @@ export function grab(img, x, y, scale = 1, angle = 0, out = new Float32Array((2*
 }
 export const similarity = (a,b) => { let s=0; for (let i=0;i<a.length;i++) s+=a[i]*b[i]; return s; };
 
-// Best match near (x,y) for a patch seen at this apparent size and tilt.
-const scratch = new Float32Array((2*R+1)**2);
-export function search(img, tpl, x, y, rx, scale = 1, angle = 0, ry = rx) {
-  const score = (u,v) =>
-    grab(img, u, v, scale, angle, scratch) ? similarity(tpl, scratch) : -1;
-  const top = [];                       // five best coarse positions
-  for (let v=-ry; v<=ry; v+=3) for (let u=-rx; u<=rx; u+=3) {
-    const c = {x:Math.round(x)+u, y:Math.round(y)+v};
-    c.score = score(c.x, c.y);
-    if (top.length<5 || c.score>top[4].score) {
-      top.push(c); top.sort((a,b)=>b.score-a.score); top.length=Math.min(top.length,5);
-    }
-  }
-  let best = top[0];
-  for (const c of top)
-    for (let v=-2; v<=2; v++) for (let u=-2; u<=2; u++) {
-      const s = score(c.x+u, c.y+v);
-      if (s > best.score) best = {score:s, x:c.x+u, y:c.y+v};
-    }
+// Best match for the patch near (x,y). scale = apparent size change.
+export function search(img, tpl, x, y, radius, scale = 1) {
+  let best = {score:-1, x, y};
+  const tryAt = (u,v) => {
+    const p = grab(img, u, v, scale);
+    if (!p) return;
+    const score = similarity(tpl, p);
+    if (score > best.score) best = {score, x:u, y:v};
+  };
+  for (let v=-radius; v<=radius; v+=3) for (let u=-radius; u<=radius; u+=3)
+    tryAt(Math.round(x)+u, Math.round(y)+v);
+  const c = {...best};
+  for (let v=-2; v<=2; v++) for (let u=-2; u<=2; u++) tryAt(c.x+u, c.y+v);
   return best;
 }
 
-// How much bigger and how tilted a stored patch should look from this pose.
-function warp(t, pose, P) {
-  const c = [0,1,2].map(j =>
-    pose[j]*t.right[0] + pose[4+j]*t.right[1] + pose[8+j]*t.right[2]);
-  const dist = o => Math.hypot(...sub(P, o));
-  return {
-    angle: Math.atan2(c[1], c[0]),
-    scale: P ? dist(t.o)/dist([pose[12],pose[13],pose[14]]) : 1
-  };
-}
-const template = (patch, pose) => ({patch,
-  right: [pose[0],pose[4],pose[8]], o: [pose[12],pose[13],pose[14]]});
-
-const HOLD = 8;   // missed frames tolerated before the object counts as lost
-
 export class ObjectFinder {
   constructor(K) { this.K = K; this.clear(); }
-  clear() {
-    this.first=this.recent=this.pos=this.P=this.pending=null;
-    this.sightings=[]; this.visible=false; this.missed=HOLD;
-    this.offset={x:0,y:0}; this.frames=0;
-  }
-
-  // Tracking restarted: keep what the object looks like, drop old coordinates.
-  forgetPosition() {
-    const patch = this.first?.patch || this.pending;
-    this.clear();
-    if (patch) this.first = this.recent = {patch, lost:true};
-  }
+  clear() { this.first=this.recent=this.pos=this.P=null; this.sightings=[]; this.visible=false; this.depth=null; }
 
   select(img, x, y) {
     const t = grab(img, x, y);
     if (!t) return false;
     this.clear();
-    this.pending = t; this.pos = {x, y};
+    this.first = this.recent = t;
+    this.pos = {x, y}; this.selectPose = true;
     return true;
   }
 
-  // Used while AlvaAR has no pose: follow the object in the picture only.
-  follow(img) {
-    const patch = this.pending || this.first?.patch;
-    if (!patch) return;
-    const near = this.pos && search(img, patch, this.pos.x, this.pos.y, 18);
-    this.visible = !!near && near.score > .7;
-    if (this.visible) this.pos = {x:near.x, y:near.y};
-  }
-
   update(img, pose) {
-    if (this.pending) {
-      this.first = this.recent = template(this.pending, pose);
-      this.pending = null;
-    }
     if (!this.first) return;
-    if (this.first.lost) {                  // look over the whole frame
-      const strip = 48, y = (this.frames++ % Math.ceil(img.h/strip))*strip + strip/2;
-      const f = search(img, this.first.patch, img.w/2, y, img.w>>1, 1, 0, strip/2);
-      if (f.score < .8) return;
-      this.first = this.recent = template(this.first.patch, pose);
-      this.pos = {x:f.x, y:f.y}; this.missed = 0;
-    }
-    const predicted = this.P && project(pose, this.K, this.P);
-    const at = this.P ? predicted : this.pos;
+    const K = this.K;
+    const predicted = this.P && project(pose, K, this.P);
+    // Once located, only look where geometry says the object should be.
+    if (this.P && !predicted) { this.visible=false; return; }
+    const at = predicted || this.pos;
+    const inFrame = at.x>R && at.y>R && at.x<img.w-R && at.y<img.h-R;
     let m = {score:-1};
-    if (at && at.x>-20 && at.y>-20 && at.x<img.w+20 && at.y<img.h+20) {
-      // While lost, widen the search a little more on each frame.
-      const lost = this.missed >= HOLD;
-      const radius = lost ? Math.min(96, 45+3*(this.missed-HOLD)) : 18;
-      for (const t of this.recent === this.first ? [this.first] : [this.recent, this.first]) {
-        const w = warp(t, pose, this.P);
-        const f = search(img, t.patch, at.x, at.y, radius, w.scale, w.angle);
+    if (inFrame) {
+      // Closer to the object means it looks bigger.
+      const scale = predicted && this.depth ? this.depth/predicted.z : 1;
+      const radius = this.visible ? 18 : 42;
+      m = search(img, this.recent, at.x, at.y, radius, 1);
+      if (m.score < .8) {
+        const f = search(img, this.first, at.x, at.y, radius, scale);
         if (f.score > m.score) m = f;
-        if (m.score > .85) break;
       }
     }
-    // Easier to keep the object than to pick it up again.
-    const far = at && Math.hypot(m.x-at.x, m.y-at.y) > 45;
-    const found = m.score > (this.missed < HOLD ? .68 : far ? .85 : .76);
-    this.missed = found ? 0 : Math.min(this.missed+1, 1000);
-    this.visible = this.missed < HOLD;
-    if (!found) return;
+    this.visible = m.score > (this.visible ? .72 : .8);
+    if (!this.visible) return;
     this.pos = {x:m.x, y:m.y};
     const patch = grab(img, m.x, m.y);
     // Follow gradual viewpoint changes without drifting off the object.
-    if (patch && m.score > .88) {
-      const w = warp(this.first, pose, this.P);
-      const back = grab(img, m.x, m.y, w.scale, w.angle);
-      if (back && similarity(back, this.first.patch) > .5)
-        this.recent = template(patch, pose);
-    }
-    this.sightings.push(rayFromPixel(pose, this.K, m.x, m.y));
+    if (patch && m.score > .88 && similarity(patch, this.first) > .5) this.recent = patch;
+    this.sightings.push(rayFromPixel(pose, K, m.x, m.y));
     if (this.sightings.length > 200) this.sightings.shift();
     const P = locate(this.sightings);
-    // Blend new measurements in so the saved position does not jump.
-    if (P) this.P = this.P ? this.P.map((v,i)=>v+.15*(P[i]-v)) : P;
-    // Learn how far the projection sits from where the object really appears.
-    const s = this.P && project(pose, this.K, this.P);
-    if (s) for (const k of ['x','y'])
-      this.offset[k] = Math.max(-60, Math.min(60,
-        this.offset[k] + .1*(m[k]-s[k]-this.offset[k])));
+    if (P) {
+      this.P = P;
+      if (!this.depth) this.depth = toCamera(pose, P)[2];
+    }
   }
 }
